@@ -75,6 +75,150 @@ async function getCookiesSync(url) {
 	});
 }
 
+// 获取"浏览器真实请求头 + 协议/TLS 版本"：用于反爬站解封后让 curl 复用（含 Cookie / UA / sec-ch-ua 等）
+// 返回 { url, status, requestHeaders:[{name,value}], protocol, tlsVersion, cipher, serverName }
+function getRequestHeaders(tab, info, cb) {
+	var tabId = (tab && tab.id !== undefined) ? tab.id : null;
+	if(tabId === null) {
+		// 没有 tab 时退回只取 cookie，避免调用方拿不到任何东西
+		getCookies(undefined, info || {}, cb);
+		return ;
+	}
+	var url = (info && info.url) ? info.url : '';
+	var timeoutMs = (info && info.param && info.param.maxRunTime) ? parseInt(info.param.maxRunTime, 10) : 30000;
+
+	var finished = false;
+	var attachedByUs = false;
+	var docRequest = null;
+	var docResponse = null;
+	var currentUrl = '';
+	var timer = null;
+
+	function finish(result) {
+		if(attachedByUs) {
+			attachedByUs = false;
+			try {
+				chrome.debugger.detach({ 'tabId': tabId }, function() {
+					void chrome.runtime.lastError;
+				});
+			}catch(e) {}
+		}
+		textToBase64(JSON.stringify(result), function(base64) {
+			cb(base64);
+		});
+	}
+
+	function done(err) {
+		if(finished) {
+			return ;
+		}
+		finished = true;
+		if(timer) {
+			clearTimeout(timer);
+			timer = null;
+		}
+		try { chrome.debugger.onEvent.removeListener(onEvent); }catch(e) {}
+
+		if(err) {
+			finish({ 'error': String(err), 'url': url });
+			return ;
+		}
+
+		var headers = [];
+		var rh = (docRequest && docRequest.headers) || {};
+		for(var k in rh) {
+			headers.push({ 'name': k, 'value': String(rh[k]) });
+		}
+		var sd = (docResponse && docResponse.securityDetails) || {};
+		var sd = (docResponse && docResponse.securityDetails) || {};
+		var baseResult = {
+			'url': currentUrl || url,
+			'status': docResponse ? (docResponse.status || 0) : 0,
+			'requestHeaders': headers,
+			'protocol': (docResponse && docResponse.protocol) ? docResponse.protocol : '',
+			'tlsVersion': sd.protocol || '',
+			'cipher': sd.cipher || '',
+			'serverName': sd.serverName || ''
+		};
+		// CDP 的 requestWillBeSent.request.headers 不含 Cookie（Chrome 隐私限制）：单独用 Network.getCookies 取并合入
+		cdp107Send(tabId, 'Network.getCookies', { 'urls': [url] }).then(function(res) {
+			var list = (res && res.cookies) ? res.cookies : [];
+			var jar = [];
+			for(var i = 0; i < list.length; i++) {
+				if(list[i] && list[i].name !== undefined) {
+					jar.push(list[i].name + '=' + (list[i].value === undefined ? '' : list[i].value));
+				}
+			}
+			if(jar.length > 0) {
+				var cookieValue = jar.join('; ');
+				var found = false;
+				for(var j = 0; j < headers.length; j++) {
+					if(String(headers[j].name).toLowerCase() === 'cookie') {
+						headers[j].value = cookieValue;
+						found = true;
+					}
+				}
+				if(!found) {
+					headers.push({ 'name': 'Cookie', 'value': cookieValue });
+				}
+			}
+			finish(baseResult);
+		}).catch(function() {
+			finish(baseResult);
+		});
+	}
+
+	function onEvent(source, method, params) {
+		if(finished || !source || source.tabId !== tabId) {
+			return ;
+		}
+		if(method === 'Network.requestWillBeSent') {
+			if((params.type === 'Document' || params.type === 'document') && !docRequest) {
+				docRequest = params.request || null;
+				if(params.documentURL) {
+					currentUrl = params.documentURL;
+				}
+			}
+		}else if(method === 'Network.responseReceived') {
+			if(params.type === 'Document' || params.type === 'document') {
+				docResponse = params.response || null;
+			}
+		}else if(method === 'Network.loadingFinished') {
+			if(docResponse) {
+				done(null);
+			}
+		}
+	}
+
+	timer = setTimeout(function() {
+		// 超时：主文档请求已捕获就返回（拿不到响应头/TLS），否则报错
+		done(docRequest ? null : 'timeout');
+	}, timeoutMs);
+
+	cdp107Attach(tabId).then(function(byUs) {
+		attachedByUs = byUs;
+		chrome.debugger.onEvent.addListener(onEvent);
+		return cdp107Send(tabId, 'Network.enable', {
+			'maxTotalBufferSize': 64 * 1024 * 1024,
+			'maxResourceBufferSize': 16 * 1024 * 1024,
+			'maxPostDataSize': 8 * 1024 * 1024
+		});
+	}).then(function() {
+		if(finished) {
+			return ;
+		}
+		// Page.navigate 保证一定发起一次导航（同 URL 重新赋值 location.href 可能被浏览器吞掉）
+		return cdp107Send(tabId, 'Page.navigate', { 'url': url }).catch(function(e) {
+			if(/context was destroyed|Cannot find context|navigated or closed/i.test(e && e.message || '')) {
+				return ;
+			}
+			throw e;
+		});
+	}).catch(function(e) {
+		done(e && e.message ? e.message : String(e));
+	});
+}
+
 //delete cookies
 function clearCookies(tab, info, cb) {
 	var c = 0;
