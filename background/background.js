@@ -842,9 +842,42 @@ function processProxyQueue() {
 //连续放行队首相同代理的任务，允许多个 tab/窗口并发执行
 function releaseProxyTasks(proxy) {
 	var s = window.spiderSlaveProxyState;
+	var releasedIds = [];
+	var dropped = [];
+
 	while(s['queue'].length > 0 && getTaskProxy(s['queue'][0]) === proxy) {
-		addSpiderSlaveUrl(s['queue'].shift());
+		var task = s['queue'].shift();
+		if(addSpiderSlaveUrl(task) === false) {
+			dropped.push(task);
+		}else{
+			releasedIds.push(task['id']);
+		}
 	}
+
+	if(releasedIds.length > 0) {
+		console.log('[spiderProxy] 放行代理任务', releasedIds.length, '个:', releasedIds.join(','));
+	}
+
+	//入队失败（已在执行中/已标记删除）不能让任务凭空消失：按失败上报，避免服务端只看到 iIsDone=1 而 sResponse 为空
+	if(dropped.length > 0) {
+		console.warn('[spiderProxy] 任务无法进入执行队列，按失败上报:', dropped.map(function(t) { return t['id']; }).join(','));
+		reportProxyTasksFailed(dropped, 'release failed');
+	}
+}
+
+//把一批任务直接按失败上报（与 failProxyTasks 的失败标记一致：base64("false")）
+function reportProxyTasksFailed(tasks, err) {
+	tasks.forEach(function(task) {
+		if(!task || task['id'] === undefined) {
+			return ;
+		}
+		window.spiderSlaveDeletedUrls[task['id']] = new Date().getTime();
+		if(window.spiderSlaveApiCb) {
+			ajaxPost({ 'admintype': 2, 'tab': {'id': 0}, 'url': window.spiderSlaveApiCb, 'data': { 'id': task['id'], 'sResponse': 'ZmFsc2U=','sFlag': window.spiderSlaveFlag,'workCreateFlag':window.workCreateFlag } }, function() {}, function() {
+				console.warn('[spiderProxy] 失败上报请求失败:', task['id'], err);
+			});
+		}
+	});
 }
 
 //连续放行队首不带代理的普通任务，它们使用启动参数/系统代理
@@ -1760,7 +1793,17 @@ function getHml(tab, info, result) {
 			}
 
 			function maincb() {
-				var sResponse = ((info.param && info.param.musave)?JSON.stringify(deleteBase64Pre(info['results'])):deleteBase64Pre(info['results'][info['results'].length-1]));
+				var sResponse;
+				if(!info['results'] || info['results'].length === 0) {
+					//没有任何结果时绝不能“静默成功”：原来 deleteBase64Pre(undefined) 会抛异常导致回调发不出去，
+					//服务端只能看到 iIsDone=0 超时重派，或被人为置 done 后留下空 sResponse。
+					console.warn('[result] 任务无结果，按失败上报:', info['id'], 'type=' + info['type'], 'save=' + (info.param && info.param.save));
+					sResponse = 'ZmFsc2U=';
+				}else if(info.param && info.param.musave) {
+					sResponse = JSON.stringify(deleteBase64Pre(info['results']));
+				}else{
+					sResponse = deleteBase64Pre(info['results'][info['results'].length-1]);
+				}
 				var url = window.spiderSlaveApiCb;
 				if(info.param && info.param.reportUrl) {
 					url = info.param.reportUrl;
@@ -2448,6 +2491,8 @@ function cdp107OnEvent(state, method, params) {
 
 function runAction107(tab, info, cb) {
 	var tabId = tab.id;
+	//成功路径原本没有任何日志，容易被误判成“任务没执行”，这里补一条开始/结束日志
+	console.log('[runAction107] 开始 tab:' + tabId, 'id:' + (info && info['id']), 'url:' + (info && info['url']), 'proxy:' + (info && info['param'] && info['param']['proxy'] ? info['param']['proxy'] : '(none)'));
 	var state = {
 		'tab': tab,
 		'info': info,
@@ -2507,6 +2552,7 @@ function runAction107(tab, info, cb) {
 		}
 		state.finished = true;
 		cleanup(true);
+		console.log('[runAction107] 完成 tab:' + tabId, 'id:' + (info && info['id']), '抓取条目:' + ((list && list.length) || 0));
 		textToBase64(JSON.stringify(list), function(base64) {
 			cb(base64);
 		});
