@@ -41,6 +41,54 @@ async function restoreData(form, $) {
 	$('#spiderSlaveUserName').html(await getWindowValue('userName'));
 }
 
+var proxyStatusTimer = null;
+
+//渲染"当前代理情况"：当前生效代理 + 队列/切换状态 + 代理认证用户
+async function restoreProxyStatus($) {
+	try {
+		var status = await getWindowValue('getProxyStatus');
+		if(!status) {
+			return ;
+		}
+
+		if(status['currentDisplay']) {
+			$('#spiderProxyCurrent').text(status['currentDisplay']);
+			$('#spiderProxyCurrent').attr('title', 'bypass: ' + (status['bypass'] || '(空)'));
+		}else{
+			$('#spiderProxyCurrent').text('无（系统/启动参数代理）');
+			$('#spiderProxyCurrent').removeAttr('title');
+		}
+
+		//切换流程中的中间态优先展示，避免和"代理生效中"混淆
+		var stateText = '空闲';
+		if(status['applying'] === true) {
+			stateText = '切换中…';
+		}else if(status['clearing'] === true) {
+			stateText = '恢复代理中…';
+		}else if(status['closingTabs'] === true) {
+			stateText = '关闭TAB中…';
+		}else if(status['current']) {
+			stateText = '代理生效中';
+		}else if(status['queueCount'] > 0) {
+			stateText = '等待切换';
+		}
+
+		var extra = '';
+		if(status['auth']) {
+			extra += ' · 认证 ' + status['auth'];
+		}
+		if(status['retry'] > 0) {
+			extra += ' · 重试 ' + status['retry'];
+		}
+
+		$('#spiderProxyQueue').text(status['queueCount']);
+		$('#spiderProxyState').text(stateText);
+		$('#spiderProxyAuth').text(extra);
+	} catch (e) {
+		console.warn('getProxyStatus 获取失败', e);
+	}
+}
+
 layui.use(['element', 'layer', 'form', 'jquery'],function () {
 	var form = layui.form;
 	var $ = layui.$;
@@ -56,6 +104,13 @@ layui.use(['element', 'layer', 'form', 'jquery'],function () {
 	}
 
 	restoreData(form, $);
+
+	//代理状态每 2 秒刷新一次，popup 关闭后定时器随页面销毁
+	restoreProxyStatus($);
+	clearInterval(proxyStatusTimer);
+	proxyStatusTimer = setInterval(function() {
+		restoreProxyStatus($);
+	}, 2000);
 
 	form.on('switch(spiderSlaveOn)', function (data) {
 		chrome.storage.local.set({ 'spiderSlaveOn': data.elem.checked }, async function () {

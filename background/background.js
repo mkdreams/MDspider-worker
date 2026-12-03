@@ -682,7 +682,8 @@ function getTaskProxy(task) {
 
 function hasProxyWork() {
 	var s = window.spiderSlaveProxyState;
-	return s['queue'].length > 0 || s['applying'] === true || s['clearing'] === true || s['closingTabs'] === true || s['current'] !== null;
+	// current 不再算"有代理工作"：代理任务结束后会保留当前代理，不能因此阻塞拉取新任务
+	return s['queue'].length > 0 || s['applying'] === true || s['clearing'] === true || s['closingTabs'] === true;
 }
 
 function addSpiderSlaveUrl(task) {
@@ -745,17 +746,8 @@ function processProxyQueue() {
 	}
 
 	if(s['queue'].length === 0) {
-		//代理任务全部结束且引擎空闲后，关闭所有 tab 再清除扩展代理设置，恢复启动参数/系统代理
-		if(s['current'] !== null) {
-			if(isEngineIdle()) {
-				s['closingTabs'] = true;
-				closeTabsForProxySwitch(function() {
-					s['closingTabs'] = false;
-					clearProxySetting();
-				});
-			}
-			return true;
-		}
+		//代理任务跑完**保留当前代理**：等下一个代理任务来了再切换；
+		//只有遇到"没有代理信息"的任务时才在下面分支里还原（closeTabs + clearProxySetting）
 		return false;
 	}
 
@@ -1228,6 +1220,49 @@ function registerProxyAuth() {
 }
 
 registerProxyAuth();
+
+//popup 展示：把任务代理生成一段不含密码的可读文本
+function spiderProxyDisplay(proxyStr) {
+	if(proxyStr === null || proxyStr === undefined || proxyStr === '') {
+		return '';
+	}
+
+	var parsed = parseProxy(proxyStr);
+	if(parsed['type'] === 'fixed') {
+		return parsed['scheme'] + '://' + (parsed['username'] !== null ? parsed['username'] + '@' : '') + parsed['host'] + ':' + parsed['port'];
+	}
+	if(parsed['type'] === 'pac') {
+		return 'PAC: ' + parsed['url'];
+	}
+	if(parsed['type'] === 'direct') {
+		return '直连 (direct)';
+	}
+	if(parsed['type'] === 'system') {
+		return '系统代理 (system)';
+	}
+	return '无效配置';
+}
+
+//popup 展示：当前代理情况摘要（只读，不含密码）
+function getProxyStatus() {
+	var s = window.spiderSlaveProxyState || {};
+	var queue = s['queue'] || [];
+	var current = (s['current'] === null || s['current'] === undefined) ? '' : s['current'];
+	var creds = s['creds'] || null;
+
+	return {
+		'current': current,
+		'currentDisplay': spiderProxyDisplay(current),
+		'queueCount': queue.length,
+		'applying': s['applying'] === true,
+		'clearing': s['clearing'] === true,
+		'closingTabs': s['closingTabs'] === true,
+		'retry': s['retry'] || 0,
+		'auth': creds ? (creds['username'] + '@' + creds['host'] + ':' + creds['port']) : '',
+		'bypass': getProxyBypassList().join(','),
+		'keepKeyword': window.spiderSlaveProxyKeepTabKeyword
+	};
+}
 
 window["parseAction"] = function(data) {
 	v = JSON.parse(data);
