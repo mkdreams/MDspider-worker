@@ -1352,6 +1352,7 @@ function getUrlInfo(types,domain) {
 	var nowTimeStamp = new Date().getTime();
 	var needAgain = nowTimeStamp - 300000;
 	var urlId = -1;
+	var newTabUrlId = -1;
 	var matched = false;
 	for (var id in window.spiderSlaveUrls) {
 		if(!window.spiderSlaveUrls[id]) {
@@ -1362,14 +1363,12 @@ function getUrlInfo(types,domain) {
 			window.spiderSlaveUrls[id]['iSort'] = 0;
 		}
 
-		//first run open new tab
+		//first run open new tab：需要新开标签的候选里按 iSort desc、同 iSort 取 id 小的（id 升序枚举，严格大于保证先到的 id 优先）
 		if(!domain && window.spiderSlaveUrls[id]['param'] && window.spiderSlaveUrls[id]['param']['lockTab'] && window.spiderSlaveUrls[id]['param']['lockTabFlag'] && !window.lockTabFlagToTab[window.spiderSlaveUrls[id]['param']['lockTabFlag']]) {
-			if(urlId > -1) {
-				window.spiderSlaveUrls[urlId]['runStartTime'] = 0;
+			if(newTabUrlId == -1 || window.spiderSlaveUrls[id]['iSort'] > window.spiderSlaveUrls[newTabUrlId]['iSort']) {
+				newTabUrlId = id;
 			}
-			window.spiderSlaveUrls[id]['runStartTime'] = nowTimeStamp;
-			urlId = id;
-			break;
+			continue;
 		}
 
 		var canRun = checkCanRun(types,domain,id,needAgain);
@@ -1390,6 +1389,14 @@ function getUrlInfo(types,domain) {
 			window.spiderSlaveUrls[id]['runStartTime'] = nowTimeStamp;
 			urlId = id;
 		}
+	}
+
+	if(newTabUrlId != -1) {
+		if(urlId > -1) {
+			window.spiderSlaveUrls[urlId]['runStartTime'] = 0;
+		}
+		window.spiderSlaveUrls[newTabUrlId]['runStartTime'] = nowTimeStamp;
+		return newTabUrlId;
 	}
 
 	return urlId;
