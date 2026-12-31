@@ -93,8 +93,15 @@ function getRequestHeaders(tab, info, cb) {
 	var docResponse = null;
 	var currentUrl = '';
 	var timer = null;
+	var docRequestId = '';
+	var graceTimer = null;
+	var challengeWait = false;
 
 	function finish(result) {
+		if(graceTimer) {
+			clearTimeout(graceTimer);
+			graceTimer = null;
+		}
 		if(attachedByUs) {
 			attachedByUs = false;
 			try {
@@ -140,6 +147,35 @@ function getRequestHeaders(tab, info, cb) {
 			'cipher': sd.cipher || '',
 			'serverName': sd.serverName || ''
 		};
+		// 网络层头合并：站点 SW/WAF 注入的请求头（如 vcg 的 wt/sw-token）只在 webRequest.onBeforeSendHeaders
+		// 里看得到（run_time_api.js 已按 host 缓存）；这里等最多 wireWaitMs 取最近一条合并进主文档头。
+		// 不硬编码站名/头名：任何“文档头里没有、网络层请求上有”的头都会被补上。
+		var wireWaitMs = 1800;
+		if(info && info.param && info.param.wireWaitMs) {
+			wireWaitMs = parseInt(info.param.wireWaitMs, 10) || wireWaitMs;
+		}
+		var wireStart = Date.now();
+		var wireHost = '';
+		try { wireHost = (new URL(currentUrl || url)).hostname.toLowerCase(); } catch(e) {}
+		function finalizeWithWireHeaders() {
+			if(!wireHost || typeof window.__wirePickHeaders !== 'function' || typeof window.__wireMergeHeaders !== 'function') {
+				finish(baseResult);
+				return ;
+			}
+			(function pollWire() {
+				var wire = window.__wirePickHeaders(wireHost, currentUrl || url);
+				if(wire) {
+					window.__wireMergeHeaders(headers, wire);
+					finish(baseResult);
+					return ;
+				}
+				if(Date.now() - wireStart >= wireWaitMs) {
+					finish(baseResult);
+					return ;
+				}
+				setTimeout(pollWire, 120);
+			})();
+		}
 		// CDP 的 requestWillBeSent.request.headers 不含 Cookie（Chrome 隐私限制）：单独用 Network.getCookies 取并合入
 		cdp107Send(tabId, 'Network.getCookies', { 'urls': [url] }).then(function(res) {
 			var list = (res && res.cookies) ? res.cookies : [];
@@ -162,10 +198,30 @@ function getRequestHeaders(tab, info, cb) {
 					headers.push({ 'name': 'Cookie', 'value': cookieValue });
 				}
 			}
-			finish(baseResult);
+			finalizeWithWireHeaders();
 		}).catch(function() {
-			finish(baseResult);
+			finalizeWithWireHeaders();
 		});
+	}
+
+	function onDocLoaded() {
+		if(finished || !docResponse) {
+			return ;
+		}
+		var st = parseInt(docResponse.status || 0, 10);
+		if(st >= 200 && st < 400) {
+			done(null);
+			return ;
+		}
+		// 首个文档是 403/5xx（JS 挑战页）时，等浏览器执行挑战后自动重载出的正式文档（最多等 4 秒）
+		if(!challengeWait) {
+			challengeWait = true;
+			graceTimer = setTimeout(function() {
+				if(!finished) {
+					done(null);
+				}
+			}, 4000);
+		}
 	}
 
 	function onEvent(source, method, params) {
@@ -173,19 +229,21 @@ function getRequestHeaders(tab, info, cb) {
 			return ;
 		}
 		if(method === 'Network.requestWillBeSent') {
-			if((params.type === 'Document' || params.type === 'document') && !docRequest) {
+			if((params.type === 'Document' || params.type === 'document')) {
 				docRequest = params.request || null;
+				docResponse = null;
+				docRequestId = params.requestId || '';
 				if(params.documentURL) {
 					currentUrl = params.documentURL;
 				}
 			}
 		}else if(method === 'Network.responseReceived') {
-			if(params.type === 'Document' || params.type === 'document') {
+			if((params.type === 'Document' || params.type === 'document') && (!docRequestId || params.requestId === docRequestId)) {
 				docResponse = params.response || null;
 			}
 		}else if(method === 'Network.loadingFinished') {
-			if(docResponse) {
-				done(null);
+			if(params.requestId === docRequestId) {
+				onDocLoaded();
 			}
 		}
 	}
